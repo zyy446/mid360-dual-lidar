@@ -21,7 +21,7 @@ find_package(PCL CONFIG REQUIRED COMPONENTS
 find_package(nlohmann_json CONFIG REQUIRED)
 find_package(hiredis CONFIG REQUIRED)
 
-add_executable(livox_pcl_demo main.cpp)
+add_executable(livox_pcl_demo main.cpp logger.cpp)
 
 target_link_libraries(livox_pcl_demo PRIVATE
     ${PCL_LIBRARIES}

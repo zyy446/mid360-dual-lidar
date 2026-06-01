@@ -52,6 +52,8 @@
 #include <hiredis/hiredis.h>
 #include <nlohmann/json.hpp>
 
+#include "logger.h"
+
 using json = nlohmann::json;
 namespace fs = std::filesystem;
 
@@ -377,8 +379,8 @@ static bool StartDetachedProcess(const std::string& cmdline, const std::string& 
     );
 
     if (!ok) {
-        std::cerr << "[WARN] CreateProcess failed, err=" << GetLastError()
-            << ", cmd=" << cmdline << std::endl;
+        Logger::Warn("CreateProcess failed, err=" + std::to_string(GetLastError())
+            + ", cmd=" + cmdline);
         return false;
     }
 
@@ -391,9 +393,9 @@ static bool StartDetachedProcess(const std::string& cmdline, const std::string& 
 static void PrintResolvedPaths(const fs::path& exe_dir,
     const fs::path& livox_cfg,
     const fs::path& zone_cfg) {
-    std::cout << "[INFO] exe_dir        : " << exe_dir.string() << "\n";
-    std::cout << "[INFO] livox config   : " << livox_cfg.string() << "\n";
-    std::cout << "[INFO] zone config    : " << zone_cfg.string() << "\n";
+    Logger::Info("exe_dir        : " + exe_dir.string());
+    Logger::Info("livox config   : " + livox_cfg.string());
+    Logger::Info("zone config    : " + zone_cfg.string());
 }
 
 // =========================
@@ -546,7 +548,7 @@ static Vec3 TransformRobotToLidar(const Vec3& p, const Config& cfg) {
 
 static void PrintExtrinsicDebugSummary(const Config& cfg) {
     if (!cfg.extrinsic_enable) {
-        std::cout << "[DEBUG] extrinsic: disabled (ROI/zones in lidar frame)\n";
+        Logger::Debug("extrinsic: disabled (ROI/zones in lidar frame)");
         return;
     }
     float R[3][3];
@@ -557,17 +559,19 @@ static void PrintExtrinsicDebugSummary(const Config& cfg) {
     const float x_ground_deg = AxisInclinationToGroundDeg(R[0][0], R[1][0], R[2][0]);
     const float z_ground_deg = AxisInclinationToGroundDeg(R[0][2], R[1][2], R[2][2]);
 
-    std::cout << "[DEBUG] extrinsic: enabled | t_m=[" << cfg.t_xyz[0] << "," << cfg.t_xyz[1] << "," << cfg.t_xyz[2]
-        << "] rpy_deg=[" << cfg.rpy_deg[0] << "," << cfg.rpy_deg[1] << "," << cfg.rpy_deg[2] << "]"
-        << " extra_yaw_deg=" << cfg.extra_yaw_deg << "\n";
-    std::cout << "[DEBUG] mount tilt axis: " << cfg.mount_tilt_axis
-        << " | requested roi.frame=" << cfg.roi_frame << "\n";
-    std::cout << "[DEBUG] lidar +X in robot frame (unit): [" << R[0][0] << "," << R[1][0] << "," << R[2][0]
-        << "] | angle(lidar_x, ground_plane)=" << x_ground_deg << " deg\n";
-    std::cout << "[DEBUG] lidar +Z in robot frame (unit): [" << R[0][2] << "," << R[1][2] << "," << R[2][2]
-        << "] | angle(lidar_z, robot_z)=" << angle_deg
-        << " deg | angle(lidar_z, ground_plane)=" << z_ground_deg << " deg\n";
-    std::cout << "[DEBUG] ROI and zone AABBs follow roi.frame; use roi.frame=robot to keep the box horizontal in front of the vehicle.\n";
+    Logger::Debug("extrinsic: enabled | t_m=[" + std::to_string(cfg.t_xyz[0]) + "," + std::to_string(cfg.t_xyz[1]) + "," + std::to_string(cfg.t_xyz[2])
+        + "] rpy_deg=[" + std::to_string(cfg.rpy_deg[0]) + "," + std::to_string(cfg.rpy_deg[1]) + "," + std::to_string(cfg.rpy_deg[2]) + "]"
+        + " extra_yaw_deg=" + std::to_string(cfg.extra_yaw_deg));
+    Logger::Debug("mount tilt axis: " + cfg.mount_tilt_axis
+        + " | requested roi.frame=" + cfg.roi_frame);
+    Logger::Debug(std::string("lidar +X in robot frame (unit): [")
+        + std::to_string(R[0][0]) + "," + std::to_string(R[1][0]) + "," + std::to_string(R[2][0])
+        + "] | angle(lidar_x, ground_plane)=" + std::to_string(x_ground_deg) + " deg");
+    Logger::Debug(std::string("lidar +Z in robot frame (unit): [")
+        + std::to_string(R[0][2]) + "," + std::to_string(R[1][2]) + "," + std::to_string(R[2][2])
+        + "] | angle(lidar_z, robot_z)=" + std::to_string(angle_deg)
+        + " deg | angle(lidar_z, ground_plane)=" + std::to_string(z_ground_deg) + " deg");
+    Logger::Debug("ROI and zone AABBs follow roi.frame; use roi.frame=robot to keep the box horizontal in front of the vehicle.");
 }
 
 static float DistanceNorm(const Vec3& p) {
@@ -724,22 +728,23 @@ static void LoadTagFilterSectionObject(const json& obj, TagFilterConfig& tf) {
 }
 
 static void PrintTagFilterConfig(const TagFilterConfig& tf, const std::string& source_name) {
-    std::cout << "[INFO] Tag filter loaded from " << source_name
+    std::ostringstream oss;
+    oss << "Tag filter loaded from " << source_name
         << " | enable=" << (tf.enable ? "true" : "false")
         << " | check_glue=" << (tf.check_glue ? "true" : "false")
         << " | check_particle=" << (tf.check_particle ? "true" : "false")
-        << " | check_other=" << (tf.check_other ? "true" : "false")
-        << "\n";
+        << " | check_other=" << (tf.check_other ? "true" : "false");
+    Logger::Info(oss.str());
 
-    std::cout << "       keep_glue_levels    = [" << KeepLevelsToString(tf.keep_glue) << "]\n";
-    std::cout << "       keep_particle_levels= [" << KeepLevelsToString(tf.keep_particle) << "]\n";
-    std::cout << "       keep_other_levels   = [" << KeepLevelsToString(tf.keep_other) << "]\n";
+    Logger::Info("       keep_glue_levels    = [" + KeepLevelsToString(tf.keep_glue) + "]");
+    Logger::Info("       keep_particle_levels= [" + KeepLevelsToString(tf.keep_particle) + "]");
+    Logger::Info("       keep_other_levels   = [" + KeepLevelsToString(tf.keep_other) + "]");
 }
 
 static bool LoadZoneConfig(const std::string& path, Config& cfg) {
     std::ifstream ifs(path);
     if (!ifs.is_open()) {
-        std::cerr << "[ERR] Cannot open zone config: " << path << "\n";
+        Logger::Error("Cannot open zone config: " + path);
         return false;
     }
 
@@ -748,7 +753,7 @@ static bool LoadZoneConfig(const std::string& path, Config& cfg) {
         ifs >> j;
     }
     catch (const std::exception& e) {
-        std::cerr << "[ERR] Parse zone config json failed: " << e.what() << "\n";
+        Logger::Error("Parse zone config json failed: " + std::string(e.what()));
         return false;
     }
 
@@ -938,21 +943,21 @@ static bool LoadZoneConfig(const std::string& path, Config& cfg) {
         }
     }
     catch (const std::exception& e) {
-        std::cerr << "[ERR] Invalid zone config fields: " << e.what() << "\n";
+        Logger::Error("Invalid zone config fields: " + std::string(e.what()));
         return false;
     }
 
-    std::cout << "[INFO] Loaded zone config: " << path
-        << ", zones=" << cfg.zones.size()
-        << ", forward_axis=" << cfg.forward_axis
-        << ", roi.frame=" << cfg.roi_frame << "\n";
+    Logger::Info("Loaded zone config: " + path
+        + ", zones=" + std::to_string(cfg.zones.size())
+        + ", forward_axis=" + cfg.forward_axis
+        + ", roi.frame=" + cfg.roi_frame);
 
     if (cfg.debug_print_extrinsic_on_load) {
         PrintExtrinsicDebugSummary(cfg);
     }
     else if (cfg.extrinsic_enable) {
-        std::cout << "[INFO] extrinsic enabled: ROI/zones/clustering use roi.frame="
-            << cfg.roi_frame << " (see debug.print_extrinsic_on_load)\n";
+        Logger::Info("extrinsic enabled: ROI/zones/clustering use roi.frame="
+            + cfg.roi_frame + " (see debug.print_extrinsic_on_load)");
     }
 
     return true;
@@ -961,7 +966,7 @@ static bool LoadZoneConfig(const std::string& path, Config& cfg) {
 static bool LoadTagFilterFromLivoxConfig(const std::string& path, Config& cfg) {
     std::ifstream ifs(path);
     if (!ifs.is_open()) {
-        std::cerr << "[WARN] Cannot open livox config for app tag filter: " << path << "\n";
+        Logger::Warn("Cannot open livox config for app tag filter: " + path);
         return false;
     }
 
@@ -970,7 +975,7 @@ static bool LoadTagFilterFromLivoxConfig(const std::string& path, Config& cfg) {
         ifs >> j;
     }
     catch (const std::exception& e) {
-        std::cerr << "[WARN] Parse livox config for app tag filter failed: " << e.what() << "\n";
+        Logger::Warn("Parse livox config for app tag filter failed: " + std::string(e.what()));
         return false;
     }
 
@@ -982,7 +987,7 @@ static bool LoadTagFilterFromLivoxConfig(const std::string& path, Config& cfg) {
         }
     }
     catch (const std::exception& e) {
-        std::cerr << "[WARN] Invalid app_point_tag_filter in livox config: " << e.what() << "\n";
+        Logger::Warn("Invalid app_point_tag_filter in livox config: " + std::string(e.what()));
         return false;
     }
 
@@ -1070,11 +1075,11 @@ public:
 
         ctx_ = redisConnectWithTimeout(host_.c_str(), port_, tv);
         if (!ctx_) {
-            std::cerr << "[REDIS] redisConnectWithTimeout returned null\n";
+            Logger::Error("[REDIS] redisConnectWithTimeout returned null");
             return false;
         }
         if (ctx_->err) {
-            std::cerr << "[REDIS] connect error: " << (ctx_->errstr ? ctx_->errstr : "unknown") << "\n";
+            Logger::Error("[REDIS] connect error: " + std::string(ctx_->errstr ? ctx_->errstr : "unknown"));
             Disconnect();
             return false;
         }
@@ -1088,14 +1093,14 @@ public:
                 reply = (redisReply*)redisCommand(ctx_, "AUTH %s", password_.c_str());
             }
             if (!reply) {
-                std::cerr << "[REDIS] AUTH failed (no reply)\n";
+                Logger::Error("[REDIS] AUTH failed (no reply)");
                 Disconnect();
                 return false;
             }
             bool ok = (reply->type == REDIS_REPLY_STATUS && reply->str && std::string(reply->str) == "OK");
             if (!ok) {
-                std::cerr << "[REDIS] AUTH failed: type=" << reply->type
-                    << " msg=" << (reply->str ? reply->str : "") << "\n";
+                Logger::Error("[REDIS] AUTH failed: type=" + std::to_string(reply->type)
+                    + " msg=" + (reply->str ? reply->str : ""));
                 freeReplyObject(reply);
                 Disconnect();
                 return false;
@@ -1106,14 +1111,14 @@ public:
         if (db_ != 0) {
             redisReply* reply = (redisReply*)redisCommand(ctx_, "SELECT %d", db_);
             if (!reply) {
-                std::cerr << "[REDIS] SELECT failed (no reply)\n";
+                Logger::Error("[REDIS] SELECT failed (no reply)");
                 Disconnect();
                 return false;
             }
             bool ok = (reply->type == REDIS_REPLY_STATUS && reply->str && std::string(reply->str) == "OK");
             if (!ok) {
-                std::cerr << "[REDIS] SELECT failed: type=" << reply->type
-                    << " msg=" << (reply->str ? reply->str : "") << "\n";
+                Logger::Error("[REDIS] SELECT failed: type=" + std::to_string(reply->type)
+                    + " msg=" + (reply->str ? reply->str : ""));
                 freeReplyObject(reply);
                 Disconnect();
                 return false;
@@ -1121,8 +1126,8 @@ public:
             freeReplyObject(reply);
         }
 
-        std::cout << "[REDIS] Connected to " << host_ << ":" << port_
-            << ", db=" << db_ << ", channel=" << channel_ << "\n";
+        Logger::Info("[REDIS] Connected to " + host_ + ":" + std::to_string(port_)
+            + ", db=" + std::to_string(db_) + ", channel=" + channel_);
         return true;
     }
 
@@ -1134,14 +1139,14 @@ public:
             ctx_, "PUBLISH %s %b", channel_.c_str(), payload.data(), (size_t)payload.size());
 
         if (!reply) {
-            std::cerr << "[REDIS] PUBLISH failed (no reply), reconnecting...\n";
+            Logger::Error("[REDIS] PUBLISH failed (no reply), reconnecting...");
             Disconnect();
             return false;
         }
 
         bool ok = (reply->type == REDIS_REPLY_INTEGER);
         if (!ok) {
-            std::cerr << "[REDIS] PUBLISH unexpected reply type=" << reply->type << "\n";
+            Logger::Error("[REDIS] PUBLISH unexpected reply type=" + std::to_string(reply->type));
         }
         freeReplyObject(reply);
         return ok;
@@ -1284,8 +1289,8 @@ private:
         }
         freeReplyObject(reply);
 
-        std::cout << "[ODOM] Subscribed channel: " << channel_
-            << " @ " << host_ << ":" << port_ << " db=" << db_ << "\n";
+        Logger::Info("[ODOM] Subscribed channel: " + channel_
+            + " @ " + host_ + ":" + std::to_string(port_) + " db=" + std::to_string(db_));
         return true;
     }
 
@@ -1449,7 +1454,7 @@ void LidarInfoChangeCallback(const uint32_t handle, const LivoxLidarInfo* info, 
     (void)client_data;
     if (!info) return;
     g_lidar_online_count.fetch_add(1, std::memory_order_relaxed);
-    std::printf("[INFO] Lidar online. handle=%u\n", handle);
+    Logger::Info("Lidar online. handle=" + std::to_string(handle));
     SetLivoxLidarWorkMode(handle, kLivoxLidarNormal, nullptr, nullptr);
 }
 
@@ -1790,10 +1795,12 @@ static DetectionOutput AnalyzeCloud(
         }
 
         if (cfg.debug_log_zone_classification) {
-            std::cerr << "[DEBUG] cluster id=" << cr.id << " zone=" << z->name
+            std::ostringstream dbg;
+            dbg << "cluster id=" << cr.id << " zone=" << z->name
                 << " center_ref=(" << c_det.x << "," << c_det.y << "," << c_det.z
                 << ") ref_frame=" << ReferenceFrameName(use_world_frame)
-                << " forward_axis=" << cfg.forward_axis << "\n";
+                << " forward_axis=" << cfg.forward_axis;
+            Logger::Debug(dbg.str());
         }
 
         cr.zone = z->name;
@@ -1866,20 +1873,20 @@ static bool ValidateStartupFiles(const fs::path& livox_cfg_path,
     bool ok = true;
 
     if (!FileExists(livox_cfg_path)) {
-        std::cerr << "[ERR] Missing file: " << livox_cfg_path.string() << "\n";
+        Logger::Error("Missing file: " + livox_cfg_path.string());
         ok = false;
     }
     if (!FileExists(zone_cfg_path)) {
-        std::cerr << "[ERR] Missing file: " << zone_cfg_path.string() << "\n";
+        Logger::Error("Missing file: " + zone_cfg_path.string());
         ok = false;
     }
 
     if (!ok) {
-        std::cerr << "\nExpected layout example:\n"
-            << "  livox_pcl_demo.exe\n"
-            << "  mid360_config.json\n"
-            << "  zone_config.json\n"
-            << "  Redis/redis-server.exe\n";
+        Logger::Error("\nExpected layout example:\n"
+            "  livox_pcl_demo.exe\n"
+            "  mid360_config.json\n"
+            "  zone_config.json\n"
+            "  Redis/redis-server.exe");
     }
 
     return ok;
@@ -1892,12 +1899,12 @@ static void TryStartRedisServer(const fs::path& exe_dir) {
     fs::path redis_conf = redis_dir / "redis.windows.conf";
 
     if (!DirExists(redis_dir)) {
-        std::cout << "[INFO] Redis dir not found, skip auto start: " << redis_dir.string() << "\n";
+        Logger::Info("Redis dir not found, skip auto start: " + redis_dir.string());
         return;
     }
 
     if (!FileExists(redis_server)) {
-        std::cout << "[INFO] redis-server.exe not found, skip auto start: " << redis_server.string() << "\n";
+        Logger::Info("redis-server.exe not found, skip auto start: " + redis_server.string());
         return;
     }
 
@@ -1906,7 +1913,7 @@ static void TryStartRedisServer(const fs::path& exe_dir) {
         cmd += " " + QuoteArg(redis_conf.string());
     }
 
-    std::cout << "[INFO] Trying to start Redis server..." << std::endl;
+    Logger::Info("Trying to start Redis server...");
     if (StartDetachedProcess(cmd, redis_dir.string())) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1500));
     }
@@ -2448,6 +2455,16 @@ static fs::path WriteReportToFile(const SelfCheckReport& r, const fs::path& exe_
 int main(int argc, const char* argv[]) {
     try {
         fs::path exe_dir = GetExeDir();
+
+        // 启用 UTF-8 控制台输出（中文不乱码）
+#ifdef _WIN32
+        SetConsoleOutputCP(CP_UTF8);
+        SetConsoleCP(CP_UTF8);
+#endif
+
+        // 初始化运行时日志（WARN/ERROR 自动写入 log/ 目录）
+        Logger::Init(exe_dir);
+
         fs::path livox_cfg_path;
         fs::path zone_cfg_path;
         bool selfcheck_only = false;
@@ -2457,15 +2474,16 @@ int main(int argc, const char* argv[]) {
 
         PrintResolvedPaths(exe_dir, livox_cfg_path, zone_cfg_path);
         if (selfcheck_only) {
-            std::cout << "[INFO] 模式：--selfcheck-only (只跑自检，不进入可视化)\n";
+            Logger::Info("模式：--selfcheck-only (只跑自检，不进入可视化)");
         }
 
         if (!selfcheck_log_enabled) {
-            std::cout << "[INFO] Self-check log file output disabled.\n";
+            Logger::Info("Self-check log file output disabled.");
         }
 
         if (!ValidateStartupFiles(livox_cfg_path, zone_cfg_path)) {
-            std::cerr << "[ERR] Startup files validation failed.\n";
+            Logger::Error("Startup files validation failed.");
+            Logger::Shutdown();
             return -1;
         }
 
@@ -2495,9 +2513,10 @@ int main(int argc, const char* argv[]) {
             RenderReport(report, std::cerr);
             if (selfcheck_log_enabled) {
                 fs::path log_path = WriteReportToFile(report, exe_dir, livox_cfg_path);
-                std::cerr << "[INFO] 自检日志：" << log_path.string() << "\n";
+                Logger::Info("自检日志：" + log_path.string());
             }
-            std::cerr << "[ERR] 自检在 SDK 启动前已发现致命错误，终止启动。\n";
+            Logger::Error("自检在 SDK 启动前已发现致命错误，终止启动。");
+            Logger::Shutdown();
             return 1;
         }
 
@@ -2522,7 +2541,7 @@ int main(int argc, const char* argv[]) {
         odom_sub.Start();
 
         if (!LivoxLidarSdkInit(livox_cfg_path.string().c_str())) {
-            std::printf("Livox Init Failed\n");
+            Logger::Error("Livox SDK Init Failed");
             CheckItem fail; fail.name = "Livox SDK 初始化";
             fail.status = CheckStatus::Fail;
             fail.detail_lines.push_back("LivoxLidarSdkInit 返回 false");
@@ -2531,8 +2550,9 @@ int main(int argc, const char* argv[]) {
             RenderReport(report, std::cerr);
             if (selfcheck_log_enabled) {
                 fs::path log_path = WriteReportToFile(report, exe_dir, livox_cfg_path);
-                std::cerr << "[INFO] 自检日志：" << log_path.string() << "\n";
+                Logger::Info("自检日志：" + log_path.string());
             }
+            Logger::Shutdown();
             return 1;
         }
 
@@ -2540,7 +2560,7 @@ int main(int argc, const char* argv[]) {
         SetLivoxLidarInfoChangeCallback(LidarInfoChangeCallback, nullptr);
 
         if (!LivoxLidarSdkStart()) {
-            std::printf("LivoxLidarSdkStart Failed\n");
+            Logger::Error("Livox SDK Start Failed");
             LivoxLidarSdkUninit();
             CheckItem fail; fail.name = "Livox SDK 启动";
             fail.status = CheckStatus::Fail;
@@ -2549,8 +2569,9 @@ int main(int argc, const char* argv[]) {
             RenderReport(report, std::cerr);
             if (selfcheck_log_enabled) {
                 fs::path log_path = WriteReportToFile(report, exe_dir, livox_cfg_path);
-                std::cerr << "[INFO] 自检日志：" << log_path.string() << "\n";
+                Logger::Info("自检日志：" + log_path.string());
             }
+            Logger::Shutdown();
             return 1;
         }
 
@@ -2564,18 +2585,20 @@ int main(int argc, const char* argv[]) {
         RenderReport(report, std::cout);
         if (selfcheck_log_enabled) {
             fs::path log_path = WriteReportToFile(report, exe_dir, livox_cfg_path);
-            std::cout << "[INFO] 自检日志：" << log_path.string() << "\n";
+            Logger::Info("自检日志：" + log_path.string());
         }
 
         if (report.has_fatal()) {
-            std::cerr << "[ERR] 自检发现致命错误，终止启动。\n";
+            Logger::Error("自检发现致命错误，终止启动。");
+            Logger::Shutdown();
             odom_sub.Stop();
             LivoxLidarSdkUninit();
             return 1;
         }
 
         if (selfcheck_only) {
-            std::cout << "[INFO] --selfcheck-only 完成，退出。\n";
+            Logger::Info("--selfcheck-only 完成，退出。");
+            Logger::Shutdown();
             odom_sub.Stop();
             LivoxLidarSdkUninit();
             return 0;
@@ -2622,8 +2645,8 @@ int main(int argc, const char* argv[]) {
 
                     if (world_frame_requested && !odom_available) {
                         if (!warned_world_frame_without_odom) {
-                            std::cerr << "[WARN] roi.frame=world but no odom is available yet. "
-                                << "Falling back to robot frame for cropping and visualization.\n";
+                            Logger::Warn("roi.frame=world but no odom is available yet. "
+                                "Falling back to robot frame for cropping and visualization.");
                             warned_world_frame_without_odom = true;
                         }
                     }
@@ -2644,10 +2667,12 @@ int main(int argc, const char* argv[]) {
                         const int iv = std::max(100, cfg.debug_log_roi_interval_ms);
                         if (dbg_now - last_roi_debug_log >= std::chrono::milliseconds(iv)) {
                             last_roi_debug_log = dbg_now;
-                            std::cerr << "[DEBUG] points raw_frame=" << cloud_frame->size()
+                            std::ostringstream dbg;
+                            dbg << "points raw_frame=" << cloud_frame->size()
                                 << " after_roi_and_transform=" << raw_filtered->size()
                                 << " after_voxel=" << process_cloud->size()
-                                << " ref_frame=" << ReferenceFrameName(use_world_frame) << "\n";
+                                << " ref_frame=" << ReferenceFrameName(use_world_frame);
+                            Logger::Debug(dbg.str());
                         }
                     }
 
@@ -2687,7 +2712,7 @@ int main(int argc, const char* argv[]) {
                                 bool redis_publish_ok = false;
 
                                 if (cfg.print_json_to_cmd && changed) {
-                                    std::cout << s << std::endl;
+                                    Logger::Info(s);
                                 }
 
                                 if (cfg.redis_enable) {
@@ -2712,7 +2737,7 @@ int main(int argc, const char* argv[]) {
                             }
                         }
                         catch (const std::exception& e) {
-                            std::cerr << "[WARN] json dump/publish failed: " << e.what() << std::endl;
+                            Logger::Warn("json dump/publish failed: " + std::string(e.what()));
                         }
 
                         last_print = now;
@@ -2730,18 +2755,21 @@ int main(int argc, const char* argv[]) {
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
 
-        std::cout << "[INFO] Viewer was stopped, exiting main loop." << std::endl;
+        Logger::Info("Viewer was stopped, exiting main loop.");
+        Logger::Shutdown();
 
         odom_sub.Stop();
         LivoxLidarSdkUninit();
         return 0;
     }
     catch (const std::exception& e) {
-        std::cerr << "[EXCEPTION] " << e.what() << std::endl;
+        Logger::Error(std::string("[EXCEPTION] ") + e.what());
+        Logger::Shutdown();
         return -1;
     }
     catch (...) {
-        std::cerr << "[EXCEPTION] Unknown exception" << std::endl;
+        Logger::Error("[EXCEPTION] Unknown exception");
+        Logger::Shutdown();
         return -2;
     }
 }
