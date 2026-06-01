@@ -82,6 +82,12 @@ void Logger::Init(const fs::path& exeDir) {
     }
 
     s_initialized = true;
+
+    // 在控制台公布日志文件路径，方便用户定位
+    std::cout << "[INFO] 运行时日志: " << s_logFilePath.string() << std::endl;
+    if (!s_file.is_open()) {
+        std::cerr << "[WARN] 无法创建日志文件: " << s_logFilePath.string() << std::endl;
+    }
 }
 
 void Logger::Shutdown() {
@@ -102,6 +108,14 @@ void Logger::Error(const std::string& msg) { Write(Level::Error, msg); }
 fs::path Logger::LogFilePath() {
     std::lock_guard<std::mutex> lk(s_mutex);
     return s_logFilePath;
+}
+
+void Logger::RawFile(const std::string& text) {
+    std::lock_guard<std::mutex> lk(s_mutex);
+    if (s_file.is_open()) {
+        s_file << text << "\n";
+        s_file.flush();
+    }
 }
 
 // =========================

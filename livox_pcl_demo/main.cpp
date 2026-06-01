@@ -2446,6 +2446,8 @@ static fs::path WriteReportToFile(const SelfCheckReport& r, const fs::path& exe_
     if (f.is_open()) {
         RenderReport(r, f);
     }
+    // 在运行时日志中记一笔引用，方便追溯
+    Logger::RawFile("[自检] 自检报告已保存: " + out_path.string());
     return out_path;
 }
 

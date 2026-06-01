@@ -31,6 +31,10 @@ public:
     // 获取日志文件路径（供外部显示用）
     static fs::path LogFilePath();
 
+    // 直接写入日志文件（不输出控制台，不加时间戳前缀）
+    // 用于将自检报告、路径引用等元数据记入运行时日志
+    static void RawFile(const std::string& text);
+
 private:
     static void Write(Level level, const std::string& msg);
     static std::string LevelPrefix(Level level);
