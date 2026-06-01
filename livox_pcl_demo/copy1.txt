@@ -1,0 +1,1373 @@
+#define PCL_NO_PRECOMPILE
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <WinSock2.h>
+#include <Windows.h>
+#include <WS2tcpip.h>
+#ifdef max
+#undef max
+#endif
+#ifdef min
+#undef min
+#endif
+#endif
+
+#include "livox_lidar_api.h"
+#include "livox_lidar_def.h"
+
+#include <cstdint>
+#include <array>
+#include <mutex>
+#include <atomic>
+#include <thread>
+#include <chrono>
+#include <cstdio>
+#include <iostream>
+#include <fstream>
+#include <sstream>
+#include <vector>
+#include <string>
+#include <cmath>
+#include <algorithm>
+#include <limits>
+#include <filesystem>
+#include <system_error>
+
+#include <pcl/point_cloud.h>
+#include <pcl/point_types.h>
+#include <pcl/register_point_struct.h>
+#include <pcl/visualization/pcl_visualizer.h>
+#include <pcl/filters/voxel_grid.h>
+#include <pcl/search/kdtree.h>
+#include <pcl/segmentation/extract_clusters.h>
+#include <pcl/common/centroid.h>
+#include <pcl/common/common.h>
+
+#include <hiredis/hiredis.h>
+#include <nlohmann/json.hpp>
+
+using json = nlohmann::json;
+namespace fs = std::filesystem;
+
+// =========================
+//  Զ   ԭʼ     ͣ      Livox tag  
+// =========================
+struct EIGEN_ALIGN16 PointXYZITag {
+    PCL_ADD_POINT4D;
+    float intensity;
+    std::uint8_t tag;
+    std::uint8_t conf_glue;       // bit 0~1          ճ      
+    std::uint8_t conf_particle;   // bit 2~3        ҳ   ΢С    
+    std::uint8_t conf_other;      // bit 4~5     
+    std::uint8_t reserved_bits;   // bit 6~7
+    EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+};
+
+POINT_CLOUD_REGISTER_POINT_STRUCT(PointXYZITag,
+    (float, x, x)
+    (float, y, y)
+    (float, z, z)
+    (float, intensity, intensity)
+    (std::uint8_t, tag, tag)
+    (std::uint8_t, conf_glue, conf_glue)
+    (std::uint8_t, conf_particle, conf_particle)
+    (std::uint8_t, conf_other, conf_other)
+    (std::uint8_t, reserved_bits, reserved_bits)
+)
+
+using RawPointT = PointXYZITag;
+using RawCloudT = pcl::PointCloud<RawPointT>;
+using ProcPointT = pcl::PointXYZI;
+using ProcCloudT = pcl::PointCloud<ProcPointT>;
+
+// =========================
+//   ǩλ    
+// =========================
+static inline uint8_t GetGlueConfidence(uint8_t tag) {
+    return tag & 0x03;
+}
+
+static inline uint8_t GetParticleConfidence(uint8_t tag) {
+    return (tag >> 2) & 0x03;
+}
+
+static inline uint8_t GetOtherConfidence(uint8_t tag) {
+    return (tag >> 4) & 0x03;
+}
+
+static inline uint8_t GetReservedBits(uint8_t tag) {
+    return (tag >> 6) & 0x03;
+}
+
+static inline const char* ConfToText(uint8_t c) {
+    switch (c) {
+    case 0: return "  ";
+    case 1: return "  ";
+    case 2: return "  ";
+    default: return "    ";
+    }
+}
+
+// =========================
+// ȫ ֵ  ƣ Livox ص д 룩
+// =========================
+static std::mutex g_mtx;
+static RawCloudT::Ptr g_cloud(new RawCloudT());
+static std::atomic<bool> g_has_new(false);
+static std::atomic<uint64_t> g_packet_count(0);
+static std::atomic<uint32_t> g_last_data_type(0);
+
+// =========================
+//    ýṹ  
+// =========================
+struct ZoneDef {
+    int id = 0;
+    std::string name;
+    std::string display_name;
+    float min_v = 0.f;
+    float max_v = 0.f;
+    int color_r = 255, color_g = 255, color_b = 255;
+    std::string trigger_code;
+    int priority = 0;
+};
+
+struct TagFilterConfig {
+    bool enable = false;
+
+    //  Ƿ    ö Ӧ 2bit  ֶεĹ   
+    bool check_glue = true;       // bit 0~1          ճ      
+    bool check_particle = false;  // bit 2~3         ҳ   ΢  
+    bool check_other = false;     // bit 4~5      
+
+    //  ±  0/1/2/3  ֱ        /  /  /    
+    std::array<bool, 4> keep_glue = { true, true, true, false };
+    std::array<bool, 4> keep_particle = { true, true, true, false };
+    std::array<bool, 4> keep_other = { true, true, true, false };
+};
+
+struct Config {
+    // frame
+    std::string lidar_frame_id = "mid360_lidar";
+    std::string robot_frame_id = "base_link";
+    std::string forward_axis = "x";
+
+    // roi
+    float roi_x_min = 0.f, roi_x_max = 15.f;
+    float roi_y_min = -2.f, roi_y_max = 2.f;
+    float roi_z_min = -1.f, roi_z_max = 2.f;
+
+    // preprocess
+    bool enable_voxel = true;
+    float voxel_leaf_size = 0.08f;
+    float near_blind_distance_m = 0.30f;
+
+    // clustering
+    float cluster_tolerance = 0.25f;
+    int min_cluster_size = 20;
+    int max_cluster_size = 10000;
+
+    // visualization
+    int point_size = 2;
+    bool show_zone_boxes = true;
+    bool show_cluster_boxes = true;
+    bool show_status_text = true;
+    int viewer_fps_limit = 30;
+    int shape_update_interval_ms = 200;
+
+    // output
+    bool print_json_to_cmd = false;
+    bool print_only_when_changed = false;
+    int print_interval_ms = 200;
+
+    // redis publish
+    bool redis_enable = false;
+    std::string redis_host = "127.0.0.1";
+    int redis_port = 6379;
+    std::string redis_password = "";
+    int redis_db = 0;
+    std::string redis_channel = "mid360:clusters";
+    bool redis_publish_only_when_has_clusters = true;
+    int redis_connect_timeout_ms = 1000;
+    int redis_reconnect_interval_ms = 1000;
+
+    // extrinsic
+    bool extrinsic_enable = false;
+    float t_xyz[3] = { 0.f, 0.f, 0.f };
+    float rpy_deg[3] = { 0.f, 0.f, 0.f };
+
+    // tag    Ŷȹ   
+    TagFilterConfig tag_filter;
+
+    std::vector<ZoneDef> zones;
+};
+
+// =========================
+//     ṹ  
+// =========================
+struct Vec3 {
+    float x = 0.f, y = 0.f, z = 0.f;
+};
+
+struct ClusterResult {
+    int id = 0;
+    std::string zone;
+    std::string zone_display;
+    int point_count = 0;
+    Vec3 center_lidar;
+    Vec3 center_robot;
+    float distance_center_m = 0.f;
+    float distance_nearest_m = 0.f;
+
+    Vec3 min_pt;
+    Vec3 max_pt;
+    int color_r = 0, color_g = 255, color_b = 255;
+};
+
+struct DetectionOutput {
+    uint64_t timestamp_ms = 0;
+    std::string frame_id;
+    std::string trigger_zone = "none";
+    std::string trigger_display = "none";
+    std::string trigger_code = "NONE";
+    int trigger_priority = 0;
+    int cluster_count = 0;
+    float nearest_obstacle_distance_m = -1.f;
+
+    int raw_filtered_point_count = 0; //      ROI /      / tag    ˺ 
+    int process_point_count = 0;      //      voxel   
+
+    std::vector<ClusterResult> clusters;
+};
+
+// =========================
+// Windows / ·   /    ̸   
+// =========================
+static fs::path GetExePath() {
+#ifdef _WIN32
+    char buffer[MAX_PATH] = { 0 };
+    DWORD len = GetModuleFileNameA(nullptr, buffer, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) {
+        return fs::current_path() / "livox_pcl_demo.exe";
+    }
+    return fs::path(buffer);
+#else
+    return fs::current_path() / "livox_pcl_demo.exe";
+#endif
+}
+
+static fs::path GetExeDir() {
+    return GetExePath().parent_path();
+}
+
+static bool FileExists(const fs::path& p) {
+    std::error_code ec;
+    return fs::exists(p, ec) && fs::is_regular_file(p, ec);
+}
+
+static bool DirExists(const fs::path& p) {
+    std::error_code ec;
+    return fs::exists(p, ec) && fs::is_directory(p, ec);
+}
+
+#ifdef _WIN32
+static std::string QuoteArg(const std::string& s) {
+    return "\"" + s + "\"";
+}
+
+static bool StartDetachedProcess(const std::string& cmdline, const std::string& workdir = "") {
+    STARTUPINFOA si{};
+    PROCESS_INFORMATION pi{};
+    si.cb = sizeof(si);
+
+    std::string mutable_cmd = cmdline;
+
+    BOOL ok = CreateProcessA(
+        nullptr,
+        mutable_cmd.data(),
+        nullptr,
+        nullptr,
+        FALSE,
+        CREATE_NEW_CONSOLE,
+        nullptr,
+        workdir.empty() ? nullptr : workdir.c_str(),
+        &si,
+        &pi
+    );
+
+    if (!ok) {
+        std::cerr << "[WARN] CreateProcess failed, err=" << GetLastError()
+            << ", cmd=" << cmdline << std::endl;
+        return false;
+    }
+
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+#endif
+
+static void PrintResolvedPaths(const fs::path& exe_dir,
+    const fs::path& livox_cfg,
+    const fs::path& zone_cfg) {
+    std::cout << "[INFO] exe_dir        : " << exe_dir.string() << "\n";
+    std::cout << "[INFO] livox config   : " << livox_cfg.string() << "\n";
+    std::cout << "[INFO] zone config    : " << zone_cfg.string() << "\n";
+}
+
+// =========================
+//    ߺ   
+// =========================
+static uint64_t NowMs() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+static float Deg2Rad(float d) { return d * 3.1415926535f / 180.f; }
+
+static bool IsFinite3(float x, float y, float z) {
+    return std::isfinite(x) && std::isfinite(y) && std::isfinite(z);
+}
+
+static float GetForwardValue(const Vec3& p, const Config& cfg) {
+    if (cfg.forward_axis == "x" || cfg.forward_axis == "X") return p.x;
+    if (cfg.forward_axis == "y" || cfg.forward_axis == "Y") return p.y;
+    if (cfg.forward_axis == "z" || cfg.forward_axis == "Z") return p.z;
+    return p.x;
+}
+
+static Vec3 TransformLidarToRobot(const Vec3& p, const Config& cfg) {
+    if (!cfg.extrinsic_enable) return p;
+
+    float roll = Deg2Rad(cfg.rpy_deg[0]);
+    float pitch = Deg2Rad(cfg.rpy_deg[1]);
+    float yaw = Deg2Rad(cfg.rpy_deg[2]);
+
+    float cr = std::cos(roll), sr = std::sin(roll);
+    float cp = std::cos(pitch), sp = std::sin(pitch);
+    float cy = std::cos(yaw), sy = std::sin(yaw);
+
+    float R[3][3] = {
+        { cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr },
+        { sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr },
+        { -sp,     cp * sr,                cp * cr }
+    };
+
+    Vec3 out;
+    out.x = R[0][0] * p.x + R[0][1] * p.y + R[0][2] * p.z + cfg.t_xyz[0];
+    out.y = R[1][0] * p.x + R[1][1] * p.y + R[1][2] * p.z + cfg.t_xyz[1];
+    out.z = R[2][0] * p.x + R[2][1] * p.y + R[2][2] * p.z + cfg.t_xyz[2];
+    return out;
+}
+
+static float DistanceNorm(const Vec3& p) {
+    return std::sqrt(p.x * p.x + p.y * p.y + p.z * p.z);
+}
+
+static const ZoneDef* ClassifyZoneByForward(const Vec3& center, const Config& cfg) {
+    float v = GetForwardValue(center, cfg);
+    for (const auto& z : cfg.zones) {
+        if (v >= z.min_v && v < z.max_v) {
+            return &z;
+        }
+    }
+    return nullptr;
+}
+
+static std::string KeepLevelsToString(const std::array<bool, 4>& keep) {
+    std::ostringstream oss;
+    bool first = true;
+    for (int i = 0; i < 4; ++i) {
+        if (keep[i]) {
+            if (!first) oss << ",";
+            oss << i;
+            first = false;
+        }
+    }
+    if (first) return "(none)";
+    return oss.str();
+}
+
+static std::array<bool, 4> ParseKeepLevels(const json& arr,
+    const std::array<bool, 4>& fallback) {
+    if (!arr.is_array()) return fallback;
+
+    std::array<bool, 4> keep = { false, false, false, false };
+    for (const auto& v : arr) {
+        int lv = -1;
+        try {
+            lv = v.get<int>();
+        }
+        catch (...) {
+            continue;
+        }
+        if (lv >= 0 && lv <= 3) {
+            keep[lv] = true;
+        }
+    }
+
+    bool any = false;
+    for (bool b : keep) {
+        if (b) {
+            any = true;
+            break;
+        }
+    }
+    return any ? keep : fallback;
+}
+
+static void LoadTagFilterSectionObject(const json& obj, TagFilterConfig& tf) {
+    tf.enable = obj.value("enable", tf.enable);
+    tf.check_glue = obj.value("check_glue", tf.check_glue);
+    tf.check_particle = obj.value("check_particle", tf.check_particle);
+    tf.check_other = obj.value("check_other", tf.check_other);
+
+    if (obj.contains("keep_glue_levels")) {
+        tf.keep_glue = ParseKeepLevels(obj["keep_glue_levels"], tf.keep_glue);
+    }
+    if (obj.contains("keep_particle_levels")) {
+        tf.keep_particle = ParseKeepLevels(obj["keep_particle_levels"], tf.keep_particle);
+    }
+    if (obj.contains("keep_other_levels")) {
+        tf.keep_other = ParseKeepLevels(obj["keep_other_levels"], tf.keep_other);
+    }
+}
+
+static void PrintTagFilterConfig(const TagFilterConfig& tf, const std::string& source_name) {
+    std::cout << "[INFO] Tag filter loaded from " << source_name
+        << " | enable=" << (tf.enable ? "true" : "false")
+        << " | check_glue=" << (tf.check_glue ? "true" : "false")
+        << " | check_particle=" << (tf.check_particle ? "true" : "false")
+        << " | check_other=" << (tf.check_other ? "true" : "false")
+        << "\n";
+
+    std::cout << "       keep_glue_levels    = [" << KeepLevelsToString(tf.keep_glue) << "]\n";
+    std::cout << "       keep_particle_levels= [" << KeepLevelsToString(tf.keep_particle) << "]\n";
+    std::cout << "       keep_other_levels   = [" << KeepLevelsToString(tf.keep_other) << "]\n";
+}
+
+static bool LoadZoneConfig(const std::string& path, Config& cfg) {
+    std::ifstream ifs(path);
+    if (!ifs.is_open()) {
+        std::cerr << "[ERR] Cannot open zone config: " << path << "\n";
+        return false;
+    }
+
+    json j;
+    try {
+        ifs >> j;
+    }
+    catch (const std::exception& e) {
+        std::cerr << "[ERR] Parse zone config json failed: " << e.what() << "\n";
+        return false;
+    }
+
+    try {
+        if (j.contains("frame") && j["frame"].is_object()) {
+            cfg.lidar_frame_id = j["frame"].value("lidar_frame_id", cfg.lidar_frame_id);
+            cfg.robot_frame_id = j["frame"].value("robot_frame_id", cfg.robot_frame_id);
+            cfg.forward_axis = j["frame"].value("forward_axis", cfg.forward_axis);
+        }
+
+        if (j.contains("roi") && j["roi"].is_object()) {
+            cfg.roi_x_min = j["roi"].value("x_min", cfg.roi_x_min);
+            cfg.roi_x_max = j["roi"].value("x_max", cfg.roi_x_max);
+            cfg.roi_y_min = j["roi"].value("y_min", cfg.roi_y_min);
+            cfg.roi_y_max = j["roi"].value("y_max", cfg.roi_y_max);
+            cfg.roi_z_min = j["roi"].value("z_min", cfg.roi_z_min);
+            cfg.roi_z_max = j["roi"].value("z_max", cfg.roi_z_max);
+        }
+
+        if (j.contains("preprocess") && j["preprocess"].is_object()) {
+            cfg.enable_voxel = j["preprocess"].value("enable_voxel", cfg.enable_voxel);
+            cfg.voxel_leaf_size = j["preprocess"].value("voxel_leaf_size", cfg.voxel_leaf_size);
+            cfg.near_blind_distance_m = j["preprocess"].value("near_blind_distance_m", cfg.near_blind_distance_m);
+        }
+
+        if (j.contains("clustering") && j["clustering"].is_object()) {
+            cfg.cluster_tolerance = j["clustering"].value("cluster_tolerance", cfg.cluster_tolerance);
+            cfg.min_cluster_size = j["clustering"].value("min_cluster_size", cfg.min_cluster_size);
+            cfg.max_cluster_size = j["clustering"].value("max_cluster_size", cfg.max_cluster_size);
+        }
+
+        if (j.contains("visualization") && j["visualization"].is_object()) {
+            cfg.point_size = j["visualization"].value("point_size", cfg.point_size);
+            cfg.show_zone_boxes = j["visualization"].value("show_zone_boxes", cfg.show_zone_boxes);
+            cfg.show_cluster_boxes = j["visualization"].value("show_cluster_boxes", cfg.show_cluster_boxes);
+            cfg.show_status_text = j["visualization"].value("show_status_text", cfg.show_status_text);
+            cfg.viewer_fps_limit = j["visualization"].value("viewer_fps_limit", cfg.viewer_fps_limit);
+            cfg.shape_update_interval_ms = j["visualization"].value("shape_update_interval_ms", cfg.shape_update_interval_ms);
+        }
+
+        if (j.contains("output") && j["output"].is_object()) {
+            cfg.print_json_to_cmd = j["output"].value("print_json_to_cmd", cfg.print_json_to_cmd);
+            cfg.print_only_when_changed = j["output"].value("print_only_when_changed", cfg.print_only_when_changed);
+            cfg.print_interval_ms = j["output"].value("print_interval_ms", cfg.print_interval_ms);
+        }
+
+        if (j.contains("redis") && j["redis"].is_object()) {
+            cfg.redis_enable = j["redis"].value("enable", cfg.redis_enable);
+            cfg.redis_host = j["redis"].value("host", cfg.redis_host);
+            cfg.redis_port = j["redis"].value("port", cfg.redis_port);
+            cfg.redis_password = j["redis"].value("password", cfg.redis_password);
+            cfg.redis_db = j["redis"].value("db", cfg.redis_db);
+            cfg.redis_channel = j["redis"].value("channel", cfg.redis_channel);
+            cfg.redis_publish_only_when_has_clusters =
+                j["redis"].value("publish_only_when_has_clusters", cfg.redis_publish_only_when_has_clusters);
+            cfg.redis_connect_timeout_ms =
+                j["redis"].value("connect_timeout_ms", cfg.redis_connect_timeout_ms);
+            cfg.redis_reconnect_interval_ms =
+                j["redis"].value("reconnect_interval_ms", cfg.redis_reconnect_interval_ms);
+        }
+
+        if (j.contains("extrinsic_lidar_to_robot") && j["extrinsic_lidar_to_robot"].is_object()) {
+            cfg.extrinsic_enable = j["extrinsic_lidar_to_robot"].value("enable", cfg.extrinsic_enable);
+
+            if (j["extrinsic_lidar_to_robot"].contains("translation_xyz_m")) {
+                auto t = j["extrinsic_lidar_to_robot"]["translation_xyz_m"];
+                if (t.is_array() && t.size() >= 3) {
+                    cfg.t_xyz[0] = t.at(0).get<float>();
+                    cfg.t_xyz[1] = t.at(1).get<float>();
+                    cfg.t_xyz[2] = t.at(2).get<float>();
+                }
+            }
+
+            if (j["extrinsic_lidar_to_robot"].contains("rotation_rpy_deg")) {
+                auto r = j["extrinsic_lidar_to_robot"]["rotation_rpy_deg"];
+                if (r.is_array() && r.size() >= 3) {
+                    cfg.rpy_deg[0] = r.at(0).get<float>();
+                    cfg.rpy_deg[1] = r.at(1).get<float>();
+                    cfg.rpy_deg[2] = r.at(2).get<float>();
+                }
+            }
+        }
+
+        if (j.contains("point_tag_filter") && j["point_tag_filter"].is_object()) {
+            LoadTagFilterSectionObject(j["point_tag_filter"], cfg.tag_filter);
+            PrintTagFilterConfig(cfg.tag_filter, "zone_config.json:point_tag_filter");
+        }
+
+        cfg.zones.clear();
+        if (j.contains("zones") && j["zones"].is_array()) {
+            for (const auto& z : j["zones"]) {
+                ZoneDef zd;
+                zd.id = z.value("id", 0);
+                zd.name = z.value("name", "");
+                zd.display_name = z.value("display_name", zd.name);
+
+                zd.min_v = z.value("x_min", 0.0f);
+                zd.max_v = z.value("x_max", 0.0f);
+
+                if (z.contains("color_rgb") && z["color_rgb"].is_array() && z["color_rgb"].size() >= 3) {
+                    zd.color_r = z["color_rgb"].at(0).get<int>();
+                    zd.color_g = z["color_rgb"].at(1).get<int>();
+                    zd.color_b = z["color_rgb"].at(2).get<int>();
+                }
+
+                zd.trigger_code = z.value("trigger_code", "NONE");
+                zd.priority = z.value("priority", 0);
+                cfg.zones.push_back(zd);
+            }
+        }
+    }
+    catch (const std::exception& e) {
+        std::cerr << "[ERR] Invalid zone config fields: " << e.what() << "\n";
+        return false;
+    }
+
+    std::cout << "[INFO] Loaded zone config: " << path
+        << ", zones=" << cfg.zones.size()
+        << ", forward_axis=" << cfg.forward_axis << "\n";
+    return true;
+}
+
+static bool LoadTagFilterFromLivoxConfig(const std::string& path, Config& cfg) {
+    std::ifstream ifs(path);
+    if (!ifs.is_open()) {
+        std::cerr << "[WARN] Cannot open livox config for app tag filter: " << path << "\n";
+        return false;
+    }
+
+    json j;
+    try {
+        ifs >> j;
+    }
+    catch (const std::exception& e) {
+        std::cerr << "[WARN] Parse livox config for app tag filter failed: " << e.what() << "\n";
+        return false;
+    }
+
+    try {
+        if (j.contains("app_point_tag_filter") && j["app_point_tag_filter"].is_object()) {
+            LoadTagFilterSectionObject(j["app_point_tag_filter"], cfg.tag_filter);
+            PrintTagFilterConfig(cfg.tag_filter, "mid360_config.json:app_point_tag_filter");
+            return true;
+        }
+    }
+    catch (const std::exception& e) {
+        std::cerr << "[WARN] Invalid app_point_tag_filter in livox config: " << e.what() << "\n";
+        return false;
+    }
+
+    return false;
+}
+
+static json BuildOutputJson(const DetectionOutput& out) {
+    json j;
+    j["timestamp_ms"] = out.timestamp_ms;
+    j["frame_id"] = out.frame_id;
+    j["trigger"] = {
+        {"zone", out.trigger_zone},
+        {"display_name", out.trigger_display},
+        {"trigger_code", out.trigger_code},
+        {"priority", out.trigger_priority}
+    };
+    j["cluster_count"] = out.cluster_count;
+    j["nearest_obstacle_distance_m"] = out.nearest_obstacle_distance_m;
+    j["raw_filtered_point_count"] = out.raw_filtered_point_count;
+    j["process_point_count"] = out.process_point_count;
+
+    j["clusters"] = json::array();
+    for (const auto& c : out.clusters) {
+        j["clusters"].push_back({
+            {"id", c.id},
+            {"zone", c.zone},
+            {"zone_display", c.zone_display},
+            {"point_count", c.point_count},
+            {"center_lidar", {{"x", c.center_lidar.x}, {"y", c.center_lidar.y}, {"z", c.center_lidar.z}}},
+            {"center_robot", {{"x", c.center_robot.x}, {"y", c.center_robot.y}, {"z", c.center_robot.z}}},
+            {"distance_center_m", c.distance_center_m},
+            {"distance_nearest_m", c.distance_nearest_m}
+            });
+    }
+    return j;
+}
+
+class RedisPublisher {
+public:
+    RedisPublisher() = default;
+    ~RedisPublisher() { Disconnect(); }
+
+    bool InitFromConfig(const Config& cfg) {
+        enable_ = cfg.redis_enable;
+        host_ = cfg.redis_host;
+        port_ = cfg.redis_port;
+        password_ = cfg.redis_password;
+        db_ = cfg.redis_db;
+        channel_ = cfg.redis_channel;
+        connect_timeout_ms_ = cfg.redis_connect_timeout_ms;
+        reconnect_interval_ms_ = cfg.redis_reconnect_interval_ms;
+        return true;
+    }
+
+    bool Enabled() const { return enable_; }
+
+    bool EnsureConnected() {
+        if (!enable_) return false;
+        if (ctx_ && ctx_->err == 0) return true;
+
+        auto now = std::chrono::steady_clock::now();
+        if (now - last_reconnect_attempt_ < std::chrono::milliseconds(reconnect_interval_ms_)) {
+            return false;
+        }
+        last_reconnect_attempt_ = now;
+
+        Disconnect();
+
+        struct timeval tv;
+        tv.tv_sec = connect_timeout_ms_ / 1000;
+        tv.tv_usec = (connect_timeout_ms_ % 1000) * 1000;
+
+        ctx_ = redisConnectWithTimeout(host_.c_str(), port_, tv);
+        if (!ctx_) {
+            std::cerr << "[REDIS] redisConnectWithTimeout returned null\n";
+            return false;
+        }
+        if (ctx_->err) {
+            std::cerr << "[REDIS] connect error: " << (ctx_->errstr ? ctx_->errstr : "unknown") << "\n";
+            Disconnect();
+            return false;
+        }
+
+        if (!password_.empty()) {
+            redisReply* reply = (redisReply*)redisCommand(ctx_, "AUTH %s", password_.c_str());
+            if (!reply) {
+                std::cerr << "[REDIS] AUTH failed (no reply)\n";
+                Disconnect();
+                return false;
+            }
+            bool ok = (reply->type == REDIS_REPLY_STATUS && reply->str && std::string(reply->str) == "OK");
+            if (!ok) {
+                std::cerr << "[REDIS] AUTH failed: type=" << reply->type
+                    << " msg=" << (reply->str ? reply->str : "") << "\n";
+                freeReplyObject(reply);
+                Disconnect();
+                return false;
+            }
+            freeReplyObject(reply);
+        }
+
+        if (db_ != 0) {
+            redisReply* reply = (redisReply*)redisCommand(ctx_, "SELECT %d", db_);
+            if (!reply) {
+                std::cerr << "[REDIS] SELECT failed (no reply)\n";
+                Disconnect();
+                return false;
+            }
+            bool ok = (reply->type == REDIS_REPLY_STATUS && reply->str && std::string(reply->str) == "OK");
+            if (!ok) {
+                std::cerr << "[REDIS] SELECT failed: type=" << reply->type
+                    << " msg=" << (reply->str ? reply->str : "") << "\n";
+                freeReplyObject(reply);
+                Disconnect();
+                return false;
+            }
+            freeReplyObject(reply);
+        }
+
+        std::cout << "[REDIS] Connected to " << host_ << ":" << port_
+            << ", db=" << db_ << ", channel=" << channel_ << "\n";
+        return true;
+    }
+
+    bool PublishJson(const std::string& payload) {
+        if (!enable_) return false;
+        if (!EnsureConnected()) return false;
+
+        redisReply* reply = (redisReply*)redisCommand(
+            ctx_, "PUBLISH %s %b", channel_.c_str(), payload.data(), (size_t)payload.size());
+
+        if (!reply) {
+            std::cerr << "[REDIS] PUBLISH failed (no reply), reconnecting...\n";
+            Disconnect();
+            return false;
+        }
+
+        bool ok = (reply->type == REDIS_REPLY_INTEGER);
+        if (!ok) {
+            std::cerr << "[REDIS] PUBLISH unexpected reply type=" << reply->type << "\n";
+        }
+        freeReplyObject(reply);
+        return ok;
+    }
+
+    void Disconnect() {
+        if (ctx_) {
+            redisFree(ctx_);
+            ctx_ = nullptr;
+        }
+    }
+
+private:
+    bool enable_ = false;
+    std::string host_ = "127.0.0.1";
+    int port_ = 6379;
+    std::string password_;
+    int db_ = 0;
+    std::string channel_ = "mid360:clusters";
+    int connect_timeout_ms_ = 1000;
+    int reconnect_interval_ms_ = 1000;
+
+    redisContext* ctx_ = nullptr;
+    std::chrono::steady_clock::time_point last_reconnect_attempt_ =
+        std::chrono::steady_clock::now() - std::chrono::hours(1);
+};
+
+// =========================
+// Livox  ص 
+// =========================
+void PointCloudCallback(uint32_t handle, const uint8_t dev_type,
+    LivoxLidarEthernetPacket* data, void* client_data) {
+    (void)handle;
+    (void)dev_type;
+    (void)client_data;
+
+    if (!data) return;
+
+    g_packet_count++;
+    g_last_data_type = data->data_type;
+
+    if (data->data_type != kLivoxLidarCartesianCoordinateHighData) return;
+
+    auto* p = reinterpret_cast<LivoxLidarCartesianHighRawPoint*>(data->data);
+
+    RawCloudT::Ptr tmp(new RawCloudT());
+    tmp->points.reserve(data->dot_num);
+
+    for (uint32_t i = 0; i < data->dot_num; ++i) {
+        RawPointT pt{};
+        pt.x = static_cast<float>(p[i].x) * 0.001f;
+        pt.y = static_cast<float>(p[i].y) * 0.001f;
+        pt.z = static_cast<float>(p[i].z) * 0.001f;
+        pt.data[3] = 1.0f;
+
+        pt.intensity = static_cast<float>(p[i].reflectivity);
+        pt.tag = p[i].tag;
+        pt.conf_glue = GetGlueConfidence(pt.tag);
+        pt.conf_particle = GetParticleConfidence(pt.tag);
+        pt.conf_other = GetOtherConfidence(pt.tag);
+        pt.reserved_bits = GetReservedBits(pt.tag);
+
+        tmp->points.push_back(pt);
+    }
+
+    tmp->width = static_cast<uint32_t>(tmp->points.size());
+    tmp->height = 1;
+    tmp->is_dense = false;
+
+    {
+        std::lock_guard<std::mutex> lk(g_mtx);
+
+        g_cloud->points.insert(g_cloud->points.end(), tmp->points.begin(), tmp->points.end());
+
+        const size_t kMaxPoints = 50000;
+        if (g_cloud->points.size() > kMaxPoints) {
+            g_cloud->points.clear();
+        }
+
+        g_cloud->width = static_cast<uint32_t>(g_cloud->points.size());
+        g_cloud->height = 1;
+        g_cloud->is_dense = false;
+        g_has_new = true;
+    }
+}
+
+void LidarInfoChangeCallback(const uint32_t handle, const LivoxLidarInfo* info, void* client_data) {
+    (void)client_data;
+    if (!info) return;
+    std::printf("[INFO] Lidar online. handle=%u\n", handle);
+    SetLivoxLidarWorkMode(handle, kLivoxLidarNormal, nullptr, nullptr);
+}
+
+// =========================
+//    ӻ     
+// =========================
+static void DrawZoneBoxes(pcl::visualization::PCLVisualizer::Ptr viewer, const Config& cfg) {
+    if (!cfg.show_zone_boxes) return;
+
+    for (size_t i = 0; i < cfg.zones.size(); ++i) {
+        viewer->removeShape("zone_box_" + std::to_string(i));
+    }
+
+    for (size_t i = 0; i < cfg.zones.size(); ++i) {
+        const auto& z = cfg.zones[i];
+        std::string id = "zone_box_" + std::to_string(i);
+
+        float x_min = cfg.roi_x_min, x_max = cfg.roi_x_max;
+        float y_min = cfg.roi_y_min, y_max = cfg.roi_y_max;
+        float z_min = cfg.roi_z_min, z_max = cfg.roi_z_max;
+
+        if (cfg.forward_axis == "x" || cfg.forward_axis == "X") {
+            x_min = z.min_v; x_max = z.max_v;
+        }
+        else if (cfg.forward_axis == "y" || cfg.forward_axis == "Y") {
+            y_min = z.min_v; y_max = z.max_v;
+        }
+        else if (cfg.forward_axis == "z" || cfg.forward_axis == "Z") {
+            z_min = z.min_v; z_max = z.max_v;
+        }
+
+        viewer->addCube(
+            x_min, x_max,
+            y_min, y_max,
+            z_min, z_max,
+            z.color_r / 255.0, z.color_g / 255.0, z.color_b / 255.0,
+            id
+        );
+        viewer->setShapeRenderingProperties(
+            pcl::visualization::PCL_VISUALIZER_REPRESENTATION,
+            pcl::visualization::PCL_VISUALIZER_REPRESENTATION_WIREFRAME, id);
+        viewer->setShapeRenderingProperties(
+            pcl::visualization::PCL_VISUALIZER_LINE_WIDTH, 2, id);
+    }
+}
+
+static void UpdateStatusText(pcl::visualization::PCLVisualizer::Ptr viewer,
+    const DetectionOutput& out, const Config& cfg) {
+    if (!cfg.show_status_text) return;
+
+    std::ostringstream oss;
+    oss << "Trigger Zone: " << out.trigger_display
+        << " | Clusters: " << out.cluster_count
+        << " | Points(raw/voxel): " << out.raw_filtered_point_count << "/" << out.process_point_count
+        << " | Nearest: ";
+
+    if (out.nearest_obstacle_distance_m < 0) oss << "N/A";
+    else oss << out.nearest_obstacle_distance_m << " m";
+
+    std::string text = oss.str();
+
+    if (!viewer->updateText(text, 10, 10, 18, 1.0, 1.0, 1.0, "status_text")) {
+        viewer->addText(text, 10, 10, 18, 1.0, 1.0, 1.0, "status_text");
+    }
+
+    std::string text2 = "Packets: " + std::to_string(g_packet_count.load()) +
+        " | data_type: " + std::to_string(g_last_data_type.load());
+    if (!viewer->updateText(text2, 10, 35, 14, 0.8, 0.8, 0.8, "status_text2")) {
+        viewer->addText(text2, 10, 35, 14, 0.8, 0.8, 0.8, "status_text2");
+    }
+}
+
+static size_t g_last_drawn_cluster_count = 0;
+
+static void ClearClusterShapes(pcl::visualization::PCLVisualizer::Ptr viewer, size_t count_to_clear) {
+    for (size_t i = 0; i < count_to_clear; ++i) {
+        viewer->removeShape("cluster_box_" + std::to_string(i));
+        viewer->removeShape("cluster_center_" + std::to_string(i));
+    }
+}
+
+static void DrawClusterShapes(pcl::visualization::PCLVisualizer::Ptr viewer,
+    const DetectionOutput& out, const Config& cfg) {
+    size_t clear_n = std::max(g_last_drawn_cluster_count, out.clusters.size());
+    ClearClusterShapes(viewer, clear_n);
+
+    if (!cfg.show_cluster_boxes) {
+        g_last_drawn_cluster_count = 0;
+        return;
+    }
+
+    const size_t draw_n = std::min<size_t>(out.clusters.size(), 16);
+
+    for (size_t i = 0; i < draw_n; ++i) {
+        const auto& c = out.clusters[i];
+
+        if (!IsFinite3(c.min_pt.x, c.min_pt.y, c.min_pt.z) ||
+            !IsFinite3(c.max_pt.x, c.max_pt.y, c.max_pt.z)) {
+            continue;
+        }
+        if (c.max_pt.x <= c.min_pt.x || c.max_pt.y <= c.min_pt.y || c.max_pt.z <= c.min_pt.z) {
+            continue;
+        }
+
+        std::string box_id = "cluster_box_" + std::to_string(i);
+        viewer->addCube(
+            c.min_pt.x, c.max_pt.x,
+            c.min_pt.y, c.max_pt.y,
+            c.min_pt.z, c.max_pt.z,
+            c.color_r / 255.0, c.color_g / 255.0, c.color_b / 255.0,
+            box_id
+        );
+        viewer->setShapeRenderingProperties(
+            pcl::visualization::PCL_VISUALIZER_REPRESENTATION,
+            pcl::visualization::PCL_VISUALIZER_REPRESENTATION_WIREFRAME, box_id);
+        viewer->setShapeRenderingProperties(
+            pcl::visualization::PCL_VISUALIZER_LINE_WIDTH, 2, box_id);
+
+        std::string center_id = "cluster_center_" + std::to_string(i);
+        viewer->addSphere(
+            pcl::PointXYZ(c.center_lidar.x, c.center_lidar.y, c.center_lidar.z),
+            0.08, 0.0, 1.0, 1.0, center_id
+        );
+    }
+
+    g_last_drawn_cluster_count = draw_n;
+}
+
+// =========================
+//    ƴ       
+// =========================
+static RawCloudT::Ptr SnapshotCloud() {
+    std::lock_guard<std::mutex> lk(g_mtx);
+    auto out = RawCloudT::Ptr(new RawCloudT());
+    *out = *g_cloud;
+    return out;
+}
+
+static bool PassTagFilter(const RawPointT& p, const TagFilterConfig& tf) {
+    if (!tf.enable) return true;
+
+    if (tf.check_glue) {
+        if (p.conf_glue > 3 || !tf.keep_glue[p.conf_glue]) return false;
+    }
+    if (tf.check_particle) {
+        if (p.conf_particle > 3 || !tf.keep_particle[p.conf_particle]) return false;
+    }
+    if (tf.check_other) {
+        if (p.conf_other > 3 || !tf.keep_other[p.conf_other]) return false;
+    }
+    return true;
+}
+
+static RawCloudT::Ptr BuildFilteredRawCloud(
+    const RawCloudT::Ptr& in, const Config& cfg) {
+    auto out = RawCloudT::Ptr(new RawCloudT());
+    if (!in || in->empty()) return out;
+
+    out->points.reserve(in->points.size());
+
+    const float min_d2 = cfg.near_blind_distance_m * cfg.near_blind_distance_m;
+
+    for (const auto& p : in->points) {
+        if (!IsFinite3(p.x, p.y, p.z)) continue;
+
+        if (p.x < cfg.roi_x_min || p.x > cfg.roi_x_max) continue;
+        if (p.y < cfg.roi_y_min || p.y > cfg.roi_y_max) continue;
+        if (p.z < cfg.roi_z_min || p.z > cfg.roi_z_max) continue;
+
+        const float d2 = p.x * p.x + p.y * p.y + p.z * p.z;
+        if (d2 < min_d2) continue;
+
+        if (!PassTagFilter(p, cfg.tag_filter)) continue;
+
+        out->points.push_back(p);
+    }
+
+    out->width = static_cast<uint32_t>(out->points.size());
+    out->height = 1;
+    out->is_dense = false;
+    return out;
+}
+
+static ProcCloudT::Ptr ConvertRawToProcessCloud(const RawCloudT::Ptr& in) {
+    auto out = ProcCloudT::Ptr(new ProcCloudT());
+    if (!in || in->empty()) return out;
+
+    out->points.reserve(in->points.size());
+    for (const auto& p : in->points) {
+        ProcPointT q;
+        q.x = p.x;
+        q.y = p.y;
+        q.z = p.z;
+        q.intensity = p.intensity;
+        out->points.push_back(q);
+    }
+
+    out->width = static_cast<uint32_t>(out->points.size());
+    out->height = 1;
+    out->is_dense = false;
+    return out;
+}
+
+static ProcCloudT::Ptr DownsampleProcessCloud(
+    const ProcCloudT::Ptr& in, const Config& cfg) {
+    if (!in) return ProcCloudT::Ptr(new ProcCloudT());
+    if (!cfg.enable_voxel || in->empty()) return in;
+
+    pcl::VoxelGrid<ProcPointT> vg;
+    vg.setInputCloud(in);
+    vg.setLeafSize(cfg.voxel_leaf_size, cfg.voxel_leaf_size, cfg.voxel_leaf_size);
+
+    auto out = ProcCloudT::Ptr(new ProcCloudT());
+    vg.filter(*out);
+    return out;
+}
+
+static DetectionOutput AnalyzeCloud(
+    const ProcCloudT::Ptr& cloud_roi,
+    const Config& cfg) {
+    DetectionOutput out;
+    out.timestamp_ms = NowMs();
+    out.frame_id = cfg.lidar_frame_id;
+    out.cluster_count = 0;
+    out.nearest_obstacle_distance_m = -1.f;
+    out.process_point_count = cloud_roi ? static_cast<int>(cloud_roi->size()) : 0;
+
+    if (!cloud_roi || cloud_roi->empty()) {
+        return out;
+    }
+
+    auto tree = pcl::search::KdTree<ProcPointT>::Ptr(new pcl::search::KdTree<ProcPointT>());
+    tree->setInputCloud(cloud_roi);
+
+    std::vector<pcl::PointIndices> cluster_indices;
+    pcl::EuclideanClusterExtraction<ProcPointT> ec;
+    ec.setClusterTolerance(cfg.cluster_tolerance);
+    ec.setMinClusterSize(cfg.min_cluster_size);
+    ec.setMaxClusterSize(cfg.max_cluster_size);
+    ec.setSearchMethod(tree);
+    ec.setInputCloud(cloud_roi);
+    ec.extract(cluster_indices);
+
+    int cid = 0;
+    for (const auto& indices : cluster_indices) {
+        if (indices.indices.empty()) continue;
+
+        ClusterResult cr;
+        cr.id = ++cid;
+        cr.point_count = static_cast<int>(indices.indices.size());
+
+        ProcCloudT::Ptr cluster_cloud(new ProcCloudT());
+        cluster_cloud->points.reserve(indices.indices.size());
+
+        float min_dist = std::numeric_limits<float>::max();
+
+        for (int idx : indices.indices) {
+            const auto& pt = cloud_roi->points[idx];
+            cluster_cloud->points.push_back(pt);
+
+            float d = std::sqrt(pt.x * pt.x + pt.y * pt.y + pt.z * pt.z);
+            if (d < min_dist) min_dist = d;
+        }
+
+        Eigen::Vector4f centroid;
+        pcl::compute3DCentroid(*cluster_cloud, centroid);
+
+        ProcPointT min_pt, max_pt;
+        pcl::getMinMax3D(*cluster_cloud, min_pt, max_pt);
+
+        cr.center_lidar = { centroid[0], centroid[1], centroid[2] };
+        cr.center_robot = TransformLidarToRobot(cr.center_lidar, cfg);
+        cr.distance_center_m = DistanceNorm(cr.center_lidar);
+        cr.distance_nearest_m = min_dist;
+        cr.min_pt = { min_pt.x, min_pt.y, min_pt.z };
+        cr.max_pt = { max_pt.x, max_pt.y, max_pt.z };
+
+        const ZoneDef* z = ClassifyZoneByForward(cr.center_lidar, cfg);
+        if (!z) {
+            continue;
+        }
+
+        cr.zone = z->name;
+        cr.zone_display = z->display_name;
+        cr.color_r = z->color_r;
+        cr.color_g = z->color_g;
+        cr.color_b = z->color_b;
+
+        if (z->priority > out.trigger_priority) {
+            out.trigger_priority = z->priority;
+            out.trigger_zone = z->name;
+            out.trigger_display = z->display_name;
+            out.trigger_code = z->trigger_code;
+        }
+
+        if (out.nearest_obstacle_distance_m < 0 ||
+            cr.distance_nearest_m < out.nearest_obstacle_distance_m) {
+            out.nearest_obstacle_distance_m = cr.distance_nearest_m;
+        }
+
+        out.clusters.push_back(cr);
+    }
+
+    out.cluster_count = static_cast<int>(out.clusters.size());
+    return out;
+}
+
+// =========================
+//     ·      
+// =========================
+static void ResolveConfigPaths(int argc, const char* argv[],
+    fs::path& livox_cfg_path,
+    fs::path& zone_cfg_path) {
+    fs::path exe_dir = GetExeDir();
+
+    if (argc >= 3) {
+        livox_cfg_path = fs::path(argv[1]);
+        zone_cfg_path = fs::path(argv[2]);
+    }
+    else {
+        livox_cfg_path = exe_dir / "mid360_config.json";
+        zone_cfg_path = exe_dir / "zone_config.json";
+    }
+
+    livox_cfg_path = fs::absolute(livox_cfg_path);
+    zone_cfg_path = fs::absolute(zone_cfg_path);
+}
+
+static bool ValidateStartupFiles(const fs::path& livox_cfg_path,
+    const fs::path& zone_cfg_path) {
+    bool ok = true;
+
+    if (!FileExists(livox_cfg_path)) {
+        std::cerr << "[ERR] Missing file: " << livox_cfg_path.string() << "\n";
+        ok = false;
+    }
+    if (!FileExists(zone_cfg_path)) {
+        std::cerr << "[ERR] Missing file: " << zone_cfg_path.string() << "\n";
+        ok = false;
+    }
+
+    if (!ok) {
+        std::cerr << "\nExpected layout example:\n"
+            << "  livox_pcl_demo.exe\n"
+            << "  mid360_config.json\n"
+            << "  zone_config.json\n"
+            << "  Redis/redis-server.exe\n";
+    }
+
+    return ok;
+}
+
+static void TryStartRedisServer(const fs::path& exe_dir) {
+#ifdef _WIN32
+    fs::path redis_dir = exe_dir / "Redis";
+    fs::path redis_server = redis_dir / "redis-server.exe";
+    fs::path redis_conf = redis_dir / "redis.windows.conf";
+
+    if (!DirExists(redis_dir)) {
+        std::cout << "[INFO] Redis dir not found, skip auto start: " << redis_dir.string() << "\n";
+        return;
+    }
+
+    if (!FileExists(redis_server)) {
+        std::cout << "[INFO] redis-server.exe not found, skip auto start: " << redis_server.string() << "\n";
+        return;
+    }
+
+    std::string cmd = QuoteArg(redis_server.string());
+    if (FileExists(redis_conf)) {
+        cmd += " " + QuoteArg(redis_conf.string());
+    }
+
+    std::cout << "[INFO] Trying to start Redis server..." << std::endl;
+    if (StartDetachedProcess(cmd, redis_dir.string())) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+    }
+#else
+    (void)exe_dir;
+#endif
+}
+
+// =========================
+//       
+// =========================
+int main(int argc, const char* argv[]) {
+    try {
+        fs::path exe_dir = GetExeDir();
+        fs::path livox_cfg_path;
+        fs::path zone_cfg_path;
+        ResolveConfigPaths(argc, argv, livox_cfg_path, zone_cfg_path);
+
+        PrintResolvedPaths(exe_dir, livox_cfg_path, zone_cfg_path);
+
+        if (!ValidateStartupFiles(livox_cfg_path, zone_cfg_path)) {
+            std::cerr << "[ERR] Startup files validation failed.\n";
+            return -1;
+        }
+
+        Config cfg;
+        if (!LoadZoneConfig(zone_cfg_path.string(), cfg)) {
+            return -1;
+        }
+
+        //        mid360_config.json      tag         
+        LoadTagFilterFromLivoxConfig(livox_cfg_path.string(), cfg);
+
+        //  ȳ    Զ      Redis     Ŀ¼   ڣ 
+        TryStartRedisServer(exe_dir);
+
+        RedisPublisher redis_pub;
+        redis_pub.InitFromConfig(cfg);
+        if (cfg.redis_enable) {
+            redis_pub.EnsureConnected();
+        }
+
+        if (!LivoxLidarSdkInit(livox_cfg_path.string().c_str())) {
+            std::printf("Livox Init Failed\n");
+            return -1;
+        }
+
+        SetLivoxLidarPointCloudCallBack(PointCloudCallback, nullptr);
+        SetLivoxLidarInfoChangeCallback(LidarInfoChangeCallback, nullptr);
+
+        auto viewer = pcl::visualization::PCLVisualizer::Ptr(
+            new pcl::visualization::PCLVisualizer("MID360 Zone Viewer"));
+        viewer->setBackgroundColor(0, 0, 0);
+        viewer->addCoordinateSystem(1.0);
+
+        auto vis_cloud = ProcCloudT::Ptr(new ProcCloudT());
+        viewer->addPointCloud<ProcPointT>(vis_cloud, "roi_cloud");
+        viewer->setPointCloudRenderingProperties(
+            pcl::visualization::PCL_VISUALIZER_POINT_SIZE, cfg.point_size, "roi_cloud");
+
+        DrawZoneBoxes(viewer, cfg);
+
+        auto last_print = std::chrono::steady_clock::now();
+        auto last_process = std::chrono::steady_clock::now();
+        auto last_render = std::chrono::steady_clock::now();
+        auto last_shape_update = std::chrono::steady_clock::now();
+
+        std::string last_json_text;
+
+        const int render_interval_ms = std::max(5, 1000 / std::max(1, cfg.viewer_fps_limit));
+        const int process_interval_ms = 50;
+        const int shape_update_interval_ms = std::max(50, cfg.shape_update_interval_ms);
+
+        while (!viewer->wasStopped()) {
+            auto now = std::chrono::steady_clock::now();
+
+            if (g_has_new.load() &&
+                now - last_process >= std::chrono::milliseconds(process_interval_ms)) {
+
+                auto cloud_snapshot = SnapshotCloud();
+                auto raw_filtered = BuildFilteredRawCloud(cloud_snapshot, cfg);
+                auto process_cloud = ConvertRawToProcessCloud(raw_filtered);
+                process_cloud = DownsampleProcessCloud(process_cloud, cfg);
+
+                DetectionOutput out = AnalyzeCloud(process_cloud, cfg);
+                out.raw_filtered_point_count = static_cast<int>(raw_filtered->size());
+                out.process_point_count = static_cast<int>(process_cloud->size());
+
+                *vis_cloud = *process_cloud;
+                viewer->updatePointCloud<ProcPointT>(vis_cloud, "roi_cloud");
+
+                UpdateStatusText(viewer, out, cfg);
+
+                if (now - last_shape_update >= std::chrono::milliseconds(shape_update_interval_ms)) {
+                    DrawClusterShapes(viewer, out, cfg);
+                    last_shape_update = now;
+                }
+
+                if (now - last_print >= std::chrono::milliseconds(cfg.print_interval_ms)) {
+                    try {
+                        json j = BuildOutputJson(out);
+                        std::string s = j.dump();
+
+                        bool changed = (!cfg.print_only_when_changed || s != last_json_text);
+
+                        if (cfg.print_json_to_cmd && changed) {
+                            std::cout << s << std::endl;
+                        }
+
+                        if (cfg.redis_enable) {
+                            bool allow_publish = true;
+                            if (cfg.redis_publish_only_when_has_clusters && out.cluster_count <= 0) {
+                                allow_publish = false;
+                            }
+                            if (allow_publish && changed) {
+                                redis_pub.PublishJson(s);
+                            }
+                        }
+
+                        if (changed) {
+                            last_json_text = s;
+                        }
+                    }
+                    catch (const std::exception& e) {
+                        std::cerr << "[WARN] json dump/publish failed: " << e.what() << std::endl;
+                    }
+
+                    last_print = now;
+                }
+
+                g_has_new = false;
+                last_process = now;
+            }
+
+            if (now - last_render >= std::chrono::milliseconds(render_interval_ms)) {
+                viewer->spinOnce(1, true);
+                last_render = now;
+            }
+
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+
+        std::cout << "[INFO] Viewer was stopped, exiting main loop." << std::endl;
+
+        LivoxLidarSdkUninit();
+        return 0;
+    }
+    catch (const std::exception& e) {
+        std::cerr << "[EXCEPTION] " << e.what() << std::endl;
+        return -1;
+    }
+    catch (...) {
+        std::cerr << "[EXCEPTION] Unknown exception" << std::endl;
+        return -2;
+    }
+}

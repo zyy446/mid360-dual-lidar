@@ -1,0 +1,41 @@
+# IDE
+.vs/
+
+# Build output
+build/
+build_selfcheck/
+build_verify/
+out/
+bin/
+
+# CMake generated
+CMakeFiles/
+cmake_install.cmake
+CMakeCache.txt
+*.cmake
+!CMakeLists.txt
+
+# Object & library files
+*.o
+*.obj
+*.ilk
+*.pdb
+*.exp
+*.lib
+*.dll
+*.exe
+*.so
+
+# Runtime data
+dump.rdb
+*.log
+
+# Package output (keep configs, skip binaries)
+release_pkg_snapshot_*/Redis/
+release_pkg_snapshot_*/*.dll
+release_pkg_snapshot_*/*.exe
+release_pkg_snapshot_*/vc_redist.x64.exe
+release_pkg_snapshot_*/log/
+
+# Livox SDK build artifacts (keep source)
+Livox-SDK2-master/Livox-SDK2-master/build/

@@ -1,0 +1,130 @@
+{
+  "version": 1,
+  "frame": {
+    "lidar_frame_id": "mid360_front",
+    "robot_frame_id": "base_link",
+    "forward_axis": "x"
+  },
+  "roi": {
+    "frame": "robot",
+    "x_min": 0.05,
+    "x_max": 4.0,
+    "y_min": -0.385,
+    "y_max": 0.385,
+    "z_min": -0.570,
+    "z_max": 0.670
+  },
+  "zones": [
+    {
+      "id": 1,
+      "name": "danger",
+      "display_name": "danger",
+      "x_min": 0.0,
+      "x_max": 1.0,
+      "color_rgb": [ 255, 0, 0 ],
+      "trigger_code": "EMERGENCY_STOP",
+      "priority": 1
+    },
+    {
+      "id": 2,
+      "name": "warning",
+      "display_name": "warning",
+      "x_min": 1.0,
+      "x_max": 2.0,
+      "color_rgb": [ 255, 180, 0 ],
+      "trigger_code": "SLOW_DOWN",
+      "priority": 2
+    },
+    {
+      "id": 3,
+      "name": "observe",
+      "display_name": "watch",
+      "x_min": 2.0,
+      "x_max": 3.0,
+      "color_rgb": [ 0, 255, 0 ],
+      "trigger_code": "KEEP_RUNNING",
+      "priority": 3
+    },
+    {
+      "id": 4,
+      "name": "far",
+      "display_name": "far",
+      "x_min": 3.0,
+      "x_max": 4.0,
+      "color_rgb": [ 0, 128, 255 ],
+      "trigger_code": "SAFE",
+      "priority": 4
+    }
+  ],
+  "preprocess": {
+    "enable_voxel": true,
+    "voxel_leaf_size": 0.02,
+    "near_blind_distance_m": 0.10
+  },
+  "clustering": {
+    "cluster_tolerance": 0.25,
+    "min_cluster_size": 10,
+    "max_cluster_size": 10000
+  },
+  "visualization": {
+    "point_size": 2,
+    "show_roi_box": true,
+    "roi_box_color_rgb": [ 0, 255, 255 ],
+    "show_zone_boxes": true,
+    "show_cluster_boxes": true,
+    "show_status_text": true,
+    "viewer_fps_limit": 30,
+    "shape_update_interval_ms": 200
+  },
+  "output": {
+    "print_json_to_cmd": true,
+    "print_only_when_changed": false,
+    "print_interval_ms": 200
+  },
+  "redis": {
+    "enable": true,
+    "host": "127.0.0.1",
+    "port": 6379,
+    "username": "",
+    "password": "",
+    "db": 0,
+    "channel": "mid360:front:clusters",
+    "publish_only_when_has_clusters": false,
+    "connect_timeout_ms": 1000,
+    "reconnect_interval_ms": 1000
+  },
+  "extrinsic_lidar_to_robot": {
+    "enable": true,
+    "translation_xyz_m": [ 0.0, 0.0, 0.0 ],
+    "rotation_rpy_deg": [ 0.0, 0.0, 0.0 ]
+  },
+  "fusion": {
+    "window_ms": 80,
+    "max_blocks": 4,
+    "use_odom_compensation": true,
+    "enable_temporal_voxel": true,
+    "temporal_voxel_size": 0.03,
+    "temporal_voxel_min_hits": 2
+  },
+  "odom": {
+    "enable": true,
+    "redis_host": "127.0.0.1",
+    "redis_port": 6379,
+    "redis_username": "",
+    "redis_password": "",
+    "redis_db": 0,
+    "redis_channel": "robot:odom:2d",
+    "reconnect_interval_ms": 1000,
+    "require_for_fusion": false,
+    "buffer_ms": 5000
+  },
+  "mount": {
+    "rotation_about_y_deg": 75.0
+  },
+  "debug": {
+    "print_extrinsic_on_load": true,
+    "log_zone_classification": false,
+    "log_roi_counts": false,
+    "log_roi_interval_ms": 1000
+  }
+}
