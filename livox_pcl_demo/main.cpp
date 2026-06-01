@@ -2487,15 +2487,15 @@ int main(int argc, const char* argv[]) {
         SetConsoleCP(CP_UTF8);
 #endif
 
-        // 初始化运行时日志（WARN/ERROR 自动写入 log/ 目录）
-        Logger::Init(exe_dir);
-
         fs::path livox_cfg_path;
         fs::path zone_cfg_path;
         bool selfcheck_only = false;
         bool selfcheck_log_enabled = true;
         ResolveConfigPaths(argc, argv, livox_cfg_path, zone_cfg_path,
             selfcheck_only, selfcheck_log_enabled);
+
+        // 初始化运行时日志（文件名带雷达标识，方便区分前后雷达）
+        Logger::Init(exe_dir, livox_cfg_path.stem().string());
 
         PrintResolvedPaths(exe_dir, livox_cfg_path, zone_cfg_path);
         if (selfcheck_only) {

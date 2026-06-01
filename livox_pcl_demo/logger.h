@@ -18,7 +18,8 @@ public:
     enum class Level { Debug, Info, Warn, Error };
 
     // 初始化：创建 log 目录 + 打开日志文件
-    static void Init(const fs::path& exeDir);
+    // tag: 可选标识（如雷达配置名），会出现在文件名中
+    static void Init(const fs::path& exeDir, const std::string& tag = "");
 
     // 关闭：刷新并关闭日志文件
     static void Shutdown();

@@ -64,7 +64,7 @@ static const char* LevelLabel(Logger::Level lv) {
 // =========================
 // 公开接口
 // =========================
-void Logger::Init(const fs::path& exeDir) {
+void Logger::Init(const fs::path& exeDir, const std::string& tag) {
     std::lock_guard<std::mutex> lk(s_mutex);
     if (s_initialized) return;
 
@@ -72,7 +72,11 @@ void Logger::Init(const fs::path& exeDir) {
     std::error_code ec;
     fs::create_directories(logDir, ec);
 
-    s_logFilePath = logDir / ("runtime_" + NowFileStr() + ".log");
+    std::string prefix = "runtime";
+    if (!tag.empty()) {
+        prefix += "_" + tag;
+    }
+    s_logFilePath = logDir / (prefix + "_" + NowFileStr() + ".log");
     s_file.open(s_logFilePath, std::ios::out | std::ios::app);
     if (s_file.is_open()) {
         // 写入 UTF-8 BOM 以便记事本正确识别
