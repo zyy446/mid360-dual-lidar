@@ -2418,6 +2418,29 @@ static void RenderReport(const SelfCheckReport& r, std::ostream& os) {
     os << "================================================\n";
 }
 
+// 将自检报告中的每项 FAIL / WARN 逐一通过 Logger 记入运行时日志
+static void LogReportItems(const SelfCheckReport& r) {
+    for (const auto& it : r.items) {
+        if (it.status == CheckStatus::Fail) {
+            Logger::Error("[自检] " + it.name + " — 失败");
+            for (const auto& d : it.detail_lines) {
+                Logger::Error("       " + d);
+            }
+            if (!it.action_hint.empty()) {
+                Logger::Error("       -> " + it.action_hint);
+            }
+        } else if (it.status == CheckStatus::Warn) {
+            Logger::Warn("[自检] " + it.name + " — 警告");
+            for (const auto& d : it.detail_lines) {
+                Logger::Warn("       " + d);
+            }
+            if (!it.action_hint.empty()) {
+                Logger::Warn("       -> " + it.action_hint);
+            }
+        }
+    }
+}
+
 static std::string TimestampForFilename() {
     auto now = std::chrono::system_clock::now();
     std::time_t t = std::chrono::system_clock::to_time_t(now);
@@ -2513,6 +2536,7 @@ int main(int argc, const char* argv[]) {
 
         if (report.has_fatal()) {
             RenderReport(report, std::cerr);
+            LogReportItems(report);
             if (selfcheck_log_enabled) {
                 fs::path log_path = WriteReportToFile(report, exe_dir, livox_cfg_path);
                 Logger::Info("自检日志：" + log_path.string());
@@ -2550,6 +2574,7 @@ int main(int argc, const char* argv[]) {
             fail.action_hint = "检查 mid360_config.json 格式、Livox SDK2 dll 是否齐全。";
             report.items.push_back(fail);
             RenderReport(report, std::cerr);
+            LogReportItems(report);
             if (selfcheck_log_enabled) {
                 fs::path log_path = WriteReportToFile(report, exe_dir, livox_cfg_path);
                 Logger::Info("自检日志：" + log_path.string());
@@ -2569,6 +2594,7 @@ int main(int argc, const char* argv[]) {
             fail.detail_lines.push_back("LivoxLidarSdkStart 返回 false");
             report.items.push_back(fail);
             RenderReport(report, std::cerr);
+            LogReportItems(report);
             if (selfcheck_log_enabled) {
                 fs::path log_path = WriteReportToFile(report, exe_dir, livox_cfg_path);
                 Logger::Info("自检日志：" + log_path.string());
@@ -2585,6 +2611,7 @@ int main(int argc, const char* argv[]) {
             cfg.redis_host, cfg.redis_port, cfg.redis_channel));
 
         RenderReport(report, std::cout);
+        LogReportItems(report);
         if (selfcheck_log_enabled) {
             fs::path log_path = WriteReportToFile(report, exe_dir, livox_cfg_path);
             Logger::Info("自检日志：" + log_path.string());
